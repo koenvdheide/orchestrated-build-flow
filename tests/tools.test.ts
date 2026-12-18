@@ -119,7 +119,7 @@ describe('build_review', () => {
     await boot($, w)
     expect((await call($, 'build_review', { checkpoint: 'spec', artifact: SPEC, question: 'Q', instructions: 'I' })).deny).toBe(noRun(TOP))
     await call($, 'build_start', { base: 'main' })
-    expect((await call($, 'build_review', { checkpoint: 'plan', artifact: PLAN, question: 'Q', instructions: 'I' })).deny).toBe('The spec receipt is missing; checkpoint plan reviews against it.')
+    expect((await call($, 'build_review', { checkpoint: 'plan', artifact: PLAN, question: 'Q', instructions: 'I' })).deny).toBe('The spec receipt is missing; checkpoint plan reviews against it. If the user approved or skipped spec, record that with build_receipt userApproved: true.')
     expect((await call($, 'build_review', { checkpoint: 'spec', artifact: 'docs/s.md', question: 'Q', instructions: 'I' })).deny).toBe("build_review for spec needs artifact, the spec file's absolute path.")
     expect((await call($, 'build_review', { checkpoint: 'spec', artifact: `${TOP}/none.md`, question: 'Q', instructions: 'I' })).deny).toContain('ENOENT')
     expect(w.reviews).toEqual([])
@@ -153,7 +153,7 @@ describe('build_receipt', () => {
     const w = await started($, on)
     const { id: runId } = await resultOf($, 'build_review', { checkpoint: 'spec', artifact: SPEC, question: 'Q', instructions: 'I' })
     finish(w, runId, 'READY', [finding('r-1.1', { file: `${TOP}/a.ts` })])
-    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).toEqual({ checkpoint: 'spec', receipt: 'written' })
+    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).toEqual({ checkpoint: 'spec', receipt: 'written', approval: 'review', artifact: SPEC })
     const receipt = (w.store.get(`run:${KEY}`) as any).receipts.spec
     expect(receipt.artifact).toBe(SPEC)
     expect(receipt.dir).toBe(null)
@@ -164,19 +164,96 @@ describe('build_receipt', () => {
 
   test('refusals', async ($, on) => {
     const w = await started($, on)
-    const receipt = (o: Record<string, unknown> = {}) => call($, 'build_receipt', { checkpoint: 'spec', userApproved: true, ...o })
-    expect((await call($, 'build_receipt', { checkpoint: 'spec' })).deny).toBe('A spec receipt needs userApproved: true, after the user approved the converged spec.')
-    expect((await receipt()).deny).toBe('Checkpoint spec has no rounds in this session for this build run.')
-    await resultOf($, 'build_review', { checkpoint: 'spec', artifact: SPEC, question: 'Q', instructions: 'I' })
-    expect((await receipt()).deny).toBe('Not converged: review r-1 is still running.')
-    finish(w, 'r-1', 'NOT READY: two gaps')
-    expect((await receipt()).deny).toBe("Not converged: the last review's verdict does not begin with READY: NOT READY: two gaps.")
-    finish(w, 'r-1', 'READY', [finding('r-1.1', { status: 'unresolved' })])
-    expect((await receipt()).deny).toBe('Not converged: finding r-1.1 is unresolved.')
-    finish(w, 'r-1', 'READY')
+    expect((await call($, 'build_receipt', { checkpoint: 'spec' })).deny).toBe('A spec receipt needs userApproved: true, after the user approved the spec.')
+    await converge($, w, 'spec')
+    const hint = ' Ask the user whether to approve it as it stands; only on their explicit yes in chat, call build_receipt with userApproved: true.'
+    const receipt = () => call($, 'build_receipt', { checkpoint: 'plan' })
+    expect((await receipt()).deny).toBe(`Checkpoint plan has no rounds in this session for this build run.${hint}`)
+    await resultOf($, 'build_review', { checkpoint: 'plan', artifact: PLAN, question: 'Q', instructions: 'I' })
+    expect((await receipt()).deny).toBe(`Not converged: review r-2 is still running.${hint}`)
+    finish(w, 'r-2', 'NOT READY: two gaps')
+    expect((await receipt()).deny).toBe(`Not converged: the last review's verdict does not begin with READY: NOT READY: two gaps.${hint}`)
+    finish(w, 'r-2', 'READY', [finding('r-2.1', { status: 'unresolved' })])
+    expect((await receipt()).deny).toBe(`Not converged: finding r-2.1 is unresolved.${hint}`)
+    finish(w, 'r-2', 'READY')
+    w.files.set(PLAN, 'plan v2')
+    expect((await receipt()).deny).toBe(`What this checkpoint certifies changed after its last round was sent; start another round.${hint}`)
+  })
+
+  test('the user approving a checkpoint writes a user-approved receipt that later phases accept', async ($, on) => {
+    const w = await started($, on)
+    const { id } = await resultOf($, 'build_review', { checkpoint: 'spec', artifact: SPEC, question: 'Q', instructions: 'I' })
+    finish(w, id, 'NOT READY: two gaps', [finding('r-1.1', { status: 'unresolved' })])
+    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).toEqual({ checkpoint: 'spec', receipt: 'written', approval: 'user', artifact: SPEC, because: "Not converged: the last review's verdict does not begin with READY: NOT READY: two gaps." })
+    const spec = (w.store.get(`run:${KEY}`) as any).receipts.spec
+    expect([spec.approval, spec.artifact, spec.findings]).toEqual(['user', SPEC, []])
+    expect(await resultOf($, 'build_status')).toMatchObject({ receipts: { spec: 'valid', plan: 'missing' }, approvals: { spec: 'user' } })
+    // The next checkpoint reviews against it, and a converged plan is review-backed.
+    await converge($, w, 'plan')
+    expect((await resultOf($, 'build_status')).approvals).toEqual({ spec: 'user', plan: 'review' })
+    // A user approval is as stale as any receipt once the document changes.
     w.files.set(SPEC, 'spec v2')
-    expect((await receipt()).deny).toBe('What this checkpoint certifies changed after its last round was sent; start another round.')
-    expect((await call($, 'build_receipt', { checkpoint: 'plan' })).deny).toBe('Checkpoint plan has no rounds in this session for this build run.')
+    expect((await resultOf($, 'build_status')).receipts.spec).toBe('stale: what it certifies changed after it was written')
+  })
+
+  test('plan and diff take a user approval too, with or without rounds', async ($, on) => {
+    const w = await started($, on)
+    await converge($, w, 'spec')
+    await resultOf($, 'build_review', { checkpoint: 'plan', artifact: PLAN, question: 'Q', instructions: 'I' })
+    finish(w, 'r-2', 'NOT READY: one gap')
+    w.files.set(PLAN, 'plan v1 edited after the last round')
+    await call($, 'build_receipt', { checkpoint: 'plan', userApproved: true })
+    expect(await resultOf($, 'build_status')).toMatchObject({ receipts: { spec: 'valid', plan: 'valid' }, approvals: { spec: 'review', plan: 'user' } })
+    expect((w.store.get(`run:${KEY}`) as any).receipts.plan.artifact).toBe(PLAN)
+    // No diff rounds at all: the surface is certified as it is now.
+    await call($, 'build_receipt', { checkpoint: 'diff', userApproved: true })
+    expect(await resultOf($, 'build_status')).toMatchObject({ receipts: { diff: 'valid' }, approvals: { diff: 'user' } })
+    w.git.set(GIT.worktree, { stdout: '+later edit\n' })
+    expect((await resultOf($, 'build_status')).receipts.diff).toBe('stale: what it certifies changed after it was written')
+  })
+
+  test('a user approval with no rounds names the document, which must be absolute', async ($, on) => {
+    const w = await started($, on)
+    expect((await call($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).deny).toBe("build_receipt for spec needs artifact, the spec file's absolute path.")
+    expect((await call($, 'build_receipt', { checkpoint: 'spec', userApproved: true, artifact: 'docs/s.md' })).deny).toBe("build_receipt for spec needs artifact, the spec file's absolute path.")
+    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true, artifact: SPEC })).toEqual({ checkpoint: 'spec', receipt: 'written', approval: 'user', artifact: SPEC, because: 'Checkpoint spec has no rounds in this session for this build run.' })
+    expect(await resultOf($, 'build_status')).toMatchObject({ receipts: { spec: 'valid' }, approvals: { spec: 'user' } })
+    expect(w.reviews).toEqual([])
+  })
+
+  test('a receipt written before approvals existed counts as review-backed', async ($, on) => {
+    const w = await started($, on)
+    await converge($, w, 'spec')
+    const run = w.store.get(`run:${KEY}`) as any
+    delete run.receipts.spec.approval
+    expect((await resultOf($, 'build_status')).approvals).toEqual({ spec: 'review' })
+  })
+
+  test('converged rounds back the receipt only for the document they reviewed', async ($, on) => {
+    const w = await started($, on)
+    const OTHER = `${TOP}/docs/superpowers/specs/other.md`
+    w.files.set(OTHER, 'other spec')
+    const { id } = await resultOf($, 'build_review', { checkpoint: 'spec', artifact: SPEC, question: 'Q', instructions: 'I' })
+    finish(w, id, 'READY')
+    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true, artifact: OTHER })).toEqual({ checkpoint: 'spec', receipt: 'written', approval: 'user', artifact: OTHER, because: `The rounds reviewed ${SPEC}, not ${OTHER}.` })
+    expect((w.store.get(`run:${KEY}`) as any).receipts.spec.artifact).toBe(OTHER)
+    // The named document is the one the rounds reviewed: still review-backed.
+    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true, artifact: SPEC })).toMatchObject({ approval: 'review' })
+    // READY rounds on a document edited since: the user's approval covers the edit.
+    w.files.set(SPEC, 'spec v2')
+    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).toMatchObject({ approval: 'user', because: 'What this checkpoint certifies changed after its last round was sent; start another round.' })
+    expect((await resultOf($, 'build_status')).receipts.spec).toBe('valid')
+  })
+
+  test('a diff review runs against a user-approved plan, and a new round withdraws a user-approved receipt', async ($, on) => {
+    const w = await started($, on)
+    await call($, 'build_receipt', { checkpoint: 'spec', userApproved: true, artifact: SPEC })
+    await call($, 'build_receipt', { checkpoint: 'plan', userApproved: true, artifact: PLAN })
+    expect((await resultOf($, 'build_status')).approvals).toEqual({ spec: 'user', plan: 'user' })
+    await resultOf($, 'build_review', { checkpoint: 'diff', question: 'Q', instructions: 'I' })
+    expect((w.reviews[0] as any).mode).toBe('diff-review')
+    await resultOf($, 'build_review', { checkpoint: 'spec', artifact: SPEC, question: 'Q', instructions: 'I' })
+    expect((await resultOf($, 'build_status')).receipts.spec).toBe('missing')
   })
 
   test('failed and cancelled rounds followed by a READY round still yield a receipt', async ($, on) => {
@@ -187,7 +264,7 @@ describe('build_receipt', () => {
     finish(w, 'r-2', null as unknown as string, [], 'cancelled')
     await resultOf($, 'build_review', { checkpoint: 'spec', artifact: SPEC, question: 'Q', instructions: 'I' })
     finish(w, 'r-3', 'READY')
-    expect((await call($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).deny).toBe(undefined)
+    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).toMatchObject({ approval: 'review' })
   })
 
   test('a later receipt still answers for an earlier round overruled after the first', async ($, on) => {
@@ -200,7 +277,9 @@ describe('build_receipt', () => {
     expect((await resultOf($, 'build_status')).rounds).toEqual({ spec: ['r-1'] })
     await resultOf($, 'build_review', { checkpoint: 'spec', artifact: SPEC, question: 'Q', instructions: 'I' })
     finish(w, 'r-2', 'READY')
-    expect((await call($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).deny).toBe('Not converged: the user rejected finding r-1.1; undo any fix and record it rejected.')
+    // Convergence refuses, so only the user's approval can still write the receipt.
+    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).toMatchObject({ approval: 'user', because: 'Not converged: the user rejected finding r-1.1; undo any fix and record it rejected.' })
+    expect((await resultOf($, 'build_status')).approvals).toEqual({ spec: 'user' })
   })
 
   test('refused while the upstream receipt does not hold', async ($, on) => {
@@ -209,7 +288,7 @@ describe('build_receipt', () => {
     await resultOf($, 'build_review', { checkpoint: 'plan', artifact: PLAN, question: 'Q', instructions: 'I' })
     finish(w, 'r-2', 'READY')
     w.files.set(SPEC, 'spec v2')
-    expect((await call($, 'build_receipt', { checkpoint: 'plan' })).deny).toBe('The spec receipt is stale: what it certifies changed after it was written.')
+    expect((await call($, 'build_receipt', { checkpoint: 'plan' })).deny).toBe('The spec receipt is stale: what it certifies changed after it was written. If the user approved or skipped spec, record that with build_receipt userApproved: true.')
   })
 })
 
@@ -274,7 +353,7 @@ describe('build_review with receipts', () => {
     expect((await resultOf($, 'build_status')).receipts.spec).toBe('valid')
     await call($, 'build_start', { base: 'main' })
     expect((await resultOf($, 'build_status')).receipts.spec).toBe('missing')
-    expect((await call($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).deny).toBe('Checkpoint spec has no rounds in this session for this build run.')
+    expect((await call($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).deny).toBe("build_receipt for spec needs artifact, the spec file's absolute path.")
   })
 })
 
@@ -324,7 +403,7 @@ describe('validity', () => {
     const { id: runId } = await resultOf($, 'build_review', { checkpoint: 'diff', question: 'Q', instructions: 'I' })
     finish(w, runId, 'READY')
     w.git.set(GIT.top, { stdout: `${TOP}-wt\n` })
-    expect((await call($, 'build_receipt', { checkpoint: 'diff' })).deny).toBe('What this checkpoint certifies changed after its last round was sent; start another round.')
+    expect((await call($, 'build_receipt', { checkpoint: 'diff' })).deny).toBe('What this checkpoint certifies changed after its last round was sent; start another round. Ask the user whether to approve it as it stands; only on their explicit yes in chat, call build_receipt with userApproved: true.')
     w.git.set(GIT.top, { stdout: `${TOP}\n` })
     expect((await call($, 'build_receipt', { checkpoint: 'diff' })).deny).toBe(undefined)
     w.git.set(GIT.top, { stdout: `${TOP}-wt\n` })
@@ -374,7 +453,7 @@ describe('validity', () => {
     // Compaction keeps the conversation, so the store is not read back.
     w.store.delete('rounds:s1')
     await $.classic.SessionStart({ source: 'compact', session_id: 's1' })
-    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).toEqual({ checkpoint: 'spec', receipt: 'written' })
+    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).toEqual({ checkpoint: 'spec', receipt: 'written', approval: 'review', artifact: SPEC })
   })
 
   test('a snapshot that cannot be saved is named in a toast and the tool still answers', async ($, on) => {
@@ -424,7 +503,7 @@ describe('validity', () => {
     w.setRuns([])
     await resultOf($, 'build_review', { checkpoint: 'spec', artifact: SPEC, question: 'Q', instructions: 'I' })
     finish(w, 'r-2', 'READY')
-    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).toEqual({ checkpoint: 'spec', receipt: 'written' })
+    expect(await resultOf($, 'build_receipt', { checkpoint: 'spec', userApproved: true })).toEqual({ checkpoint: 'spec', receipt: 'written', approval: 'review', artifact: SPEC })
   })
 
   test('a round whose conversation ended while it was prepared sends nothing', async ($, on) => {

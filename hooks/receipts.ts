@@ -30,7 +30,9 @@ export type ReviewerRun = {
   findings: ReviewerFinding[]
 }
 
-export type Receipt = { artifact: string | null; dir: string | null; fingerprint: string; findings: ReviewerFinding[] }
+// `approval` is 'review' when converged rounds back the receipt, 'user' when only the user's approval does; receipts written before it existed count as 'review'.
+export type Approval = 'review' | 'user'
+export type Receipt = { artifact: string | null; dir: string | null; fingerprint: string; findings: ReviewerFinding[]; approval?: Approval }
 export type BuildRun = { id: string; base: string; receipts: Partial<Record<Checkpoint, Receipt>> }
 
 export type Validity =
@@ -86,5 +88,5 @@ export function drift(findings: readonly ReviewerFinding[], runs: readonly Revie
 }
 
 export function stopNote(checkpoint: Checkpoint, v: Validity, checkout: string): string {
-  return `orchestrated-build-flow: the ${checkpoint} receipt is ${describe(v)} (checked in ${checkout}). Run checkpoint ${NUMBER[checkpoint]} (${MODE[checkpoint]}) first, and do not follow the skill below until build_status shows it valid, unless the user has explicitly chosen to skip that checkpoint.`
+  return `orchestrated-build-flow: the ${checkpoint} receipt is ${describe(v)} (checked in ${checkout}). Run checkpoint ${NUMBER[checkpoint]} (${MODE[checkpoint]}) first, or, if the user approves or skips it, record that with build_receipt userApproved: true (and, for spec or plan, artifact, the file's absolute path). Do not follow the skill below until build_status shows it valid.`
 }

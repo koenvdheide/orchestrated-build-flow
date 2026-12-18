@@ -3,7 +3,7 @@ import type { EngineInterface, PluginState, Register } from 'claude-code'
 
 import type { Checkpoint } from '../types'
 import { ABSOLUTE, CHECKPOINTS, GATED, MODE, READY_LINE, UPSTREAM, convergenceRefusal, describe, drift, section, sha256, snapshot, stopNote } from './receipts'
-import type { BuildRun, Receipt, ReviewerRun, Validity } from './receipts'
+import type { Approval, BuildRun, Receipt, ReviewerRun, Validity } from './receipts'
 
 // Everything that calls the engine lives in this file: the mod loader follows `$` only into
 // functions declared here, never across an import. receipts.ts holds the pure parts.
@@ -243,16 +243,20 @@ async function registerTools($: Engine): Promise<void> {
   })
   await $.tool.register({
     name: 'build_receipt',
-    description: "Write a checkpoint's receipt once its rounds have converged and nothing changed since the last was sent; refuses with the reason otherwise.",
+    description: "Write a checkpoint's receipt once its rounds have converged and nothing changed since the last was sent; refuses with the reason otherwise. With userApproved: true, the receipt is written on the user's explicit approval given in chat even when the rounds have not converged (or there are none), and build_status reports it as user-approved.",
     inputSchema: {
       type: 'object',
       required: ['checkpoint'],
-      properties: { checkpoint: { enum: ['spec', 'plan', 'diff'] }, userApproved: { type: 'boolean', description: 'spec only: true once the user approved the converged spec' } },
+      properties: {
+        checkpoint: { enum: ['spec', 'plan', 'diff'] },
+        userApproved: { type: 'boolean', description: "true once the user explicitly approved this checkpoint in chat; required for spec. Rounds that converged on this document, unchanged since, still back the receipt; otherwise it is user-approved, and the result says why" },
+        artifact: { type: 'string', description: 'the spec or plan file, absolute; names the document a user approval certifies, and is required when no round in this session reviewed it; not for diff' },
+      },
     },
   })
   await $.tool.register({
     name: 'build_status',
-    description: "This checkout's build run: each checkpoint receipt valid, stale, missing or unverifiable, and this session's review rounds.",
+    description: "This checkout's build run: each checkpoint receipt valid, stale, missing or unverifiable, whether each receipt present is backed by converged reviews or by the user's approval, and this session's review rounds.",
     inputSchema: { type: 'object', properties: {} },
   })
 }
@@ -331,7 +335,7 @@ export const register: Register = on => {
       const up = UPSTREAM[cp]
       if (up !== null) {
         const u = await checked($, c, run, up, await liveRuns($))
-        if (u.state !== 'valid') throw new Error(`The ${up} receipt is ${describe(u)}; checkpoint ${cp} reviews against it.`)
+        if (u.state !== 'valid') throw new Error(`The ${up} receipt is ${describe(u)}; checkpoint ${cp} reviews against it. If the user approved or skipped ${up}, record that with build_receipt userApproved: true.`)
       }
       const artifact = cp === 'diff' ? null : input.artifact ?? null
       if (cp !== 'diff' && (artifact === null || !ABSOLUTE.test(artifact))) throw new Error(`build_review for ${cp} needs artifact, the ${cp} file's absolute path.`)
@@ -371,28 +375,42 @@ export const register: Register = on => {
   on('tool.call', { tool: T('build_receipt') }, async ($, e) =>
     exclusive(async () => {
       await arm($)
-      const { checkpoint: cp, userApproved } = e as unknown as { checkpoint: Checkpoint; userApproved?: boolean }
-      if (cp === 'spec' && userApproved !== true) throw new Error('A spec receipt needs userApproved: true, after the user approved the converged spec.')
+      const { checkpoint: cp, userApproved, artifact: given } = e as unknown as { checkpoint: Checkpoint; userApproved?: boolean; artifact?: string }
+      if (cp === 'spec' && userApproved !== true) throw new Error('A spec receipt needs userApproved: true, after the user approved the spec.')
       const c = await checkout($)
       const run = await loadRun($, c)
       if (!run) throw new Error(noRun(c))
-      const r = (await read($, rounds))[cp]
-      if (!r || r.build !== run.id) throw new Error(`Checkpoint ${cp} has no rounds in this session for this build run.`)
+      const all = (await read($, rounds))[cp]
+      const r = all?.build === run.id ? all : undefined
       const live = await liveRuns($)
       const up = UPSTREAM[cp]
       if (up !== null) {
         const u = await checked($, c, run, up, live)
-        if (u.state !== 'valid') throw new Error(`The ${up} receipt is ${describe(u)}.`)
+        if (u.state !== 'valid') throw new Error(`The ${up} receipt is ${describe(u)}. If the user approved or skipped ${up}, record that with build_receipt userApproved: true.`)
       }
-      const refusal = convergenceRefusal(live, r.reviews)
-      if (refusal) throw new Error(`Not converged: ${refusal}.`)
-      if ((await sha256(await material($, c, run, cp, r.artifact))) !== r.fingerprint) {
-        throw new Error('What this checkpoint certifies changed after its last round was sent; start another round.')
-      }
-      const reviewed = r.reviews.map(id => live.find(x => x.id === id)).filter((x): x is ReviewerRun => x !== undefined)
-      const receipt: Receipt = { artifact: r.artifact, dir: cp === 'diff' ? c.top : null, fingerprint: r.fingerprint, findings: snapshot(reviewed) }
+      const ask = 'Ask the user whether to approve it as it stands; only on their explicit yes in chat, call build_receipt with userApproved: true.'
+      if (!r && userApproved !== true) throw new Error(`Checkpoint ${cp} has no rounds in this session for this build run. ${ask}`)
+      // The document this receipt certifies: the one named, else the one the rounds reviewed.
+      const artifact = cp === 'diff' ? null : given ?? r?.artifact ?? null
+      if (cp !== 'diff' && (artifact === null || !ABSOLUTE.test(artifact))) throw new Error(`build_receipt for ${cp} needs artifact, the ${cp} file's absolute path.`)
+      const fingerprint = await sha256(await material($, c, run, cp, artifact))
+      // Why converged rounds cannot back this receipt, or null when they can.
+      const notConverged = r && convergenceRefusal(live, r.reviews)
+      const refusal = !r
+        ? `Checkpoint ${cp} has no rounds in this session for this build run.`
+        : r.artifact !== artifact
+          ? `The rounds reviewed ${r.artifact}, not ${artifact}.`
+          : notConverged
+            ? `Not converged: ${notConverged}.`
+            : fingerprint !== r.fingerprint
+              ? 'What this checkpoint certifies changed after its last round was sent; start another round.'
+              : null
+      if (refusal !== null && userApproved !== true) throw new Error(`${refusal} ${ask}`)
+      const approval: Approval = refusal === null ? 'review' : 'user'
+      const findings = refusal === null ? snapshot((r?.reviews ?? []).flatMap(id => live.filter(x => x.id === id))) : []
+      const receipt: Receipt = { artifact, dir: cp === 'diff' ? c.top : null, fingerprint, findings, approval }
       await save($, c, run.id, b => ({ ...b, receipts: { ...b.receipts, [cp]: receipt } }))
-      return { result: JSON.stringify({ checkpoint: cp, receipt: 'written' }) }
+      return { result: JSON.stringify({ checkpoint: cp, receipt: 'written', approval, artifact, ...(refusal === null ? {} : { because: refusal }) }) }
     }),
   )
 
@@ -405,13 +423,14 @@ export const register: Register = on => {
       const live = await liveRuns($)
       const receipts: Record<string, string> = {}
       for (const cp of CHECKPOINTS) receipts[cp] = describe(await checked($, c, run, cp, live))
+      const approvals = Object.fromEntries(CHECKPOINTS.flatMap(cp => (run.receipts[cp] ? [[cp, run.receipts[cp].approval ?? 'review']] : [])))
       const all = await read($, rounds)
       const inSession = Object.fromEntries(CHECKPOINTS.flatMap(cp => {
         const r = all[cp]
         // Rounds of a checkpoint whose receipt holds stay in state; only open checkpoints are reported.
         return r && r.build === run.id && receipts[cp] !== 'valid' ? [[cp, r.reviews]] : []
       }))
-      return { result: JSON.stringify({ checkout: c.top, base: run.base, receipts, rounds: inSession }) }
+      return { result: JSON.stringify({ checkout: c.top, base: run.base, receipts, approvals, rounds: inSession }) }
     } catch (err) {
       return { deny: message(err) }
     }
